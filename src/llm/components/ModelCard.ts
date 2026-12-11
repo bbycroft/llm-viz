@@ -16,11 +16,12 @@ import { clamp } from "@/src/utils/data";
 export function drawModelCard(state: IProgramState, layout: IGptModelLayout, title: string, offset: Vec3) {
     let { render } = state;
     let { camPos } = cameraToMatrixView(state.camera);
-    let dist = camPos.dist(new Vec3(0, 0, -30)); //.add(offset));
-
-    let scale = clamp(dist / 500.0, 1.0, 800.0);
-
     let pinY = -60;
+    let cardWorldAnchor = state.camera.modelMtx.mulVec3Proj(new Vec3(0, pinY, 0).add(offset));
+    let dist = camPos.dist(cardWorldAnchor);
+
+    let scale = clamp(dist / 480.0, 1.0, 950.0);
+
     let mtx = Mat4f.fromScaleTranslation(new Vec3(scale, scale, scale), new Vec3(0, pinY, 0).add(offset))
         .mul(Mat4f.fromTranslation(new Vec3(0, -pinY, 0)));
 

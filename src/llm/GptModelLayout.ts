@@ -383,9 +383,13 @@ export function genGptModelLayout(shape: IModelShape, gptGpuModel: IGptModelLink
         let stepPerHeadY = 0; // A * cell;
 
         let attnTarget = target?.attn;
+        let nKvHeads = shape.nKvHeads ?? nHeads;
+        let kvGroupSize = Math.max(1, Math.floor(nHeads / nKvHeads));
+        let isGqaModel = nKvHeads < nHeads;
 
         let heads = [];
         for (let i = 0; i < nHeads; i++) {
+            let isKvLeader = !isGqaModel || (i % kvGroupSize === 0);
             let headZMid = headWidth * i - (nHeads - 1) * headWidth / 2;
             let qMid = headZMid + B * cell + qkvMargin;
             let kMid = headZMid;
@@ -417,10 +421,10 @@ export function genGptModelLayout(shape: IModelShape, gptGpuModel: IGptModelLink
             });
 
             let qkvWeightBlock = mk({
-                t: 'w', cx: C, cz: 1, cy: A * 3, y: y,
-                xR: qkvValLeftX, zM: kMid,
-                dimX: DimStyle.C, dimY: DimStyle.C,
-                name: 'QKV Weights',
+                t: 'w', cx: C, cz: 1, cy: isKvLeader ? A * 3 : A, y: y,
+                xR: qkvValLeftX, zM: isKvLeader ? kMid : qMid,
+                dimX: DimStyle.C, dimY: isKvLeader ? DimStyle.C : DimStyle.A,
+                name: isKvLeader ? (isGqaModel ? 'QKV Weights (KV Leader)' : 'QKV Weights') : 'Q Weights (GQA)',
             });
 
             let qBiasBlock = mk({
@@ -475,10 +479,10 @@ export function genGptModelLayout(shape: IModelShape, gptGpuModel: IGptModelLink
             });
 
             let qkvBlock = mk({
-                t: 'i', cx: T, cz: B, cy: A * 3, y: y,
-                xR: attnLeftX, zM: kMid,
-                dimX: DimStyle.T, dimY: DimStyle.C,
-                name: 'QKV vectors',
+                t: 'i', cx: T, cz: B, cy: isKvLeader ? A * 3 : A, y: y,
+                xR: attnLeftX, zM: isKvLeader ? kMid : qMid,
+                dimX: DimStyle.T, dimY: isKvLeader ? DimStyle.C : DimStyle.A,
+                name: isKvLeader ? (isGqaModel ? 'QKV vectors (KV Group)' : 'QKV vectors') : 'Q vectors (GQA)',
             });
 
             let attn2LeftX = attnLeftX - (T + 2) * cell - 2 * margin;
@@ -532,8 +536,10 @@ export function genGptModelLayout(shape: IModelShape, gptGpuModel: IGptModelLink
                 name: 'V Output',
             });
 
-            let headCubes = [...isLargeModel ? [qkvWeightBlock, qkvBlock] : [qWeightBlock, kWeightBlock, vWeightBlock, qBlock, kBlock, vBlock],
-                qBiasBlock, kBiasBlock, vBiasBlock,
+            let headCubes = [...isLargeModel
+                    ? [qkvWeightBlock, qkvBlock]
+                    : (isKvLeader ? [qWeightBlock, kWeightBlock, vWeightBlock, qBlock, kBlock, vBlock] : [qWeightBlock, qBlock]),
+                ...(isKvLeader ? [qBiasBlock, kBiasBlock, vBiasBlock] : [qBiasBlock]),
                 attnMtx, attnMtxAgg1, attnMtxAgg2, attnMtxSm, vOutBlock];
 
             let headLabel = mkLabel(1.0, headCubes);
@@ -612,16 +618,26 @@ export function genGptModelLayout(shape: IModelShape, gptGpuModel: IGptModelLink
 
         let ln2 = createLn(0, attnResidual, target?.ln_2);
 
+        let isSwiglu = shape.mlpHidden !== undefined;
+        let mlpCx = shape.mlpHidden ?? C * 4;
+
         let mlpFcWeight = mk({
-            t: 'w', cx: C * 4, cz: 1, cy: C, y: y,
+            t: 'w', cx: mlpCx, cz: 1, cy: C, y: y,
             xR: attnLeftX, zM: 0,
             access: { src: target?.mlp.fcLayer.weight, x: [0, 1, 0], y: [1, 0, 0], scale: C * 0.5 },
             dimX: DimStyle.C4, dimY: DimStyle.C,
-            name: 'MLP Weights',
+            name: isSwiglu ? 'MLP Up Weights (SwiGLU)' : 'MLP Weights',
         });
 
+        let mlpGateWeight = isSwiglu ? mk({
+            t: 'w', cx: mlpCx, cz: 1, cy: C, y: y,
+            xR: attnLeftX, zM: cell * 3,
+            dimX: DimStyle.C4, dimY: DimStyle.C,
+            name: 'MLP Gate Weights (SwiGLU)',
+        }) : null;
+
         let mlpFcBias = mk({
-            t: 'w', cx: C * 4, cz: 1, cy: 1, y: y - 1 * cell - margin,
+            t: 'w', cx: mlpCx, cz: 1, cy: 1, y: y - 1 * cell - margin,
             xR: attnLeftX, zM: 0,
             access: { src: target?.mlp.fcLayer.bias!, x: [0, 1, 0], y: [1, 0, 0], scale: C * 0.5 },
             dimX: DimStyle.C4, dimY: DimStyle.None,
@@ -631,40 +647,40 @@ export function genGptModelLayout(shape: IModelShape, gptGpuModel: IGptModelLink
         y += C * cell + margin;
 
         let mlpFc = mk({
-            t: 'i', cx: C * 4, cz: B, cy: T, y: y,
+            t: 'i', cx: mlpCx, cz: B, cy: T, y: y,
             xR: attnLeftX, zM: 0,
             access: { src: target?.mlp.fcLayer.output, x: [1, 0, 0], y: [0, 1, T], scale: 1.0 },
             deps: { dot: [[mlpFcWeight, 'xi'], [ln2.lnResid, 'yi']], dotLen: C, add: [[mlpFcBias, 'x']] },
             dimX: DimStyle.C4, dimY: DimStyle.T,
-            name: 'MLP',
+            name: isSwiglu ? 'MLP Up (SwiGLU)' : 'MLP',
             transpose: true,
         });
 
         y += T * cell + margin;
 
         let mlpAct = mk({
-            t: 'i', cx: C * 4, cz: B, cy: T, y: y,
+            t: 'i', cx: mlpCx, cz: B, cy: T, y: y,
             xR: attnLeftX, zM: 0,
             access: { src: target?.mlp.mlpGelu, x: [1, 0, 0], y: [0, 1, T], scale: 1.0 },
             deps: { add: [[mlpFc, 'xy']], special: BlKDepSpecial.Gelu },
             dimX: DimStyle.C4, dimY: DimStyle.T,
-            name: 'MLP Activation',
+            name: isSwiglu ? 'SiLU(Gate) ⊙ Up' : 'MLP Activation',
             transpose: true,
         });
 
         y += T * cell + margin;
 
         let mlpProjWeight = mk({
-            t: 'w', cx: C * 4, cz: 1, cy: C, y: y,
+            t: 'w', cx: mlpCx, cz: 1, cy: C, y: y,
             xR: attnLeftX, zM: 0,
             access: { src: target?.mlp.projLayer.weight, x: [1, 0, 0], y: [0, 1, 0], scale: C * 0.5 },
             dimX: DimStyle.C4, dimY: DimStyle.C,
-            name: 'MLP Projection Weights',
+            name: isSwiglu ? 'MLP Down Weights (SwiGLU)' : 'MLP Projection Weights',
         });
 
         let mlpProjBias = mk({
             t: 'w', cx: 1, cz: 1, cy: C, y: y,
-            xR: attnLeftX - C * 4 * cell - margin, zM: 0,
+            xR: attnLeftX - mlpCx * cell - margin, zM: 0,
             access: { src: target?.mlp.projLayer.bias!, x: [1, 0, 0], y: [0, 1, 0], scale: C * 0.5 },
             dimX: DimStyle.None, dimY: DimStyle.C, small: true,
             name: 'MLP Projection Bias',
@@ -699,6 +715,7 @@ export function genGptModelLayout(shape: IModelShape, gptGpuModel: IGptModelLink
             attnResidual,
             ...ln2.cubes,
             mlpFcWeight,
+            ...(mlpGateWeight ? [mlpGateWeight] : []),
             mlpFcBias,
             mlpFc,
             mlpAct,
@@ -714,7 +731,7 @@ export function genGptModelLayout(shape: IModelShape, gptGpuModel: IGptModelLink
         let transformerLabel = mkLabel(1.0, blockCubes);
         let selfAttendLabel = mkLabel(1.0, [...headCubes, ...projCubes]);
         let projLabel = mkLabel(1.0, projCubes);
-        let mlpLabel = mkLabel(1.0, [...ln2.cubes, mlpFcWeight, mlpFcBias, mlpFc, mlpAct, mlpProjWeight, mlpProjBias, mlpResult, mlpResidual]);
+        let mlpLabel = mkLabel(1.0, [...ln2.cubes, mlpFcWeight, ...(mlpGateWeight ? [mlpGateWeight] : []), mlpFcBias, mlpFc, mlpAct, mlpProjWeight, mlpProjBias, mlpResult, mlpResidual]);
 
         cubes.push(...blockCubes);
 
@@ -733,6 +750,7 @@ export function genGptModelLayout(shape: IModelShape, gptGpuModel: IGptModelLink
             attnResidual,
             mlpFc,
             mlpFcWeight,
+            ...(mlpGateWeight ? [mlpGateWeight] : []),
             mlpFcBias,
             mlpAct,
             mlpProjWeight,
@@ -897,9 +915,17 @@ export function genGptModelLayout(shape: IModelShape, gptGpuModel: IGptModelLink
     //     xM: 0, zM: 0,
     // });
 
-    let weightCount = vocabSize*C + T*C +
-        nBlocks * ((2*C + 4*C*C + C + 3*C) + // self attn
-                   (2*C + 4*C + 8*C*C + C)) + 2*C; // mlp
+    let nKvHeads = shape.nKvHeads ?? nHeads;
+    let isGqaOrSwiglu = shape.nKvHeads !== undefined || shape.mlpHidden !== undefined;
+    let mlpInner = shape.mlpHidden ?? 4 * C;
+    let qkvParamsPerLayer = C * (nHeads * A) + 2 * C * (nKvHeads * A) + (nHeads * A) * C;
+    let mlpParamsPerLayer = isGqaOrSwiglu ? 3 * C * mlpInner : (2 * C + 4 * C + 8 * C * C + C);
+    let normParamsPerLayer = isGqaOrSwiglu ? 2 * C : 4 * C;
+    let weightCount = isGqaOrSwiglu
+        ? vocabSize * C * 2 + nBlocks * (qkvParamsPerLayer + mlpParamsPerLayer + normParamsPerLayer) + C
+        : vocabSize * C + T * C +
+          nBlocks * ((2 * C + 4 * C * C + C + 3 * C) + // self attn
+                     (2 * C + 4 * C + 8 * C * C + C)) + 2 * C; // mlp
 
     // let decoderCount = vocabSize * C; (excluded from the weight count apparently)
 
