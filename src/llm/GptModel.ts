@@ -15,6 +15,8 @@ export interface IModelShape {
     nHeads: number;
     T: number;
     A: number;
+    nKvHeads?: number;
+    mlpHidden?: number;
 }
 
 export interface ILayerBuilder {
